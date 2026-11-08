@@ -12,8 +12,8 @@ use crate::domain::position::{
     updated_event_payload,
 };
 use crate::domain::repo::{
-    CloseWrite, MirrorIdentity, MirrorOpen, MirrorRow, MirrorWrite, OpenMirrorPosition,
-    PositionRepository, RepoError,
+    CloseWrite, MirrorEnrich, MirrorIdentity, MirrorOpen, MirrorRow, MirrorWrite,
+    OpenMirrorOutcome, OpenMirrorPosition, PositionRepository, RepoError,
 };
 
 pub(crate) struct PositionRepoPg {
@@ -156,7 +156,7 @@ impl PositionRepository for PositionRepoPg {
         Ok(found)
     }
 
-    async fn open_mirror(&self, open: MirrorOpen<'_>) -> Result<(), RepoError> {
+    async fn open_mirror(&self, open: MirrorOpen<'_>) -> Result<OpenMirrorOutcome, RepoError> {
         let snapshot = open.snapshot;
         let instance_id = open.instance_id;
         let order_link_id = open.order_link_id;
@@ -187,15 +187,16 @@ impl PositionRepository for PositionRepoPg {
             .map_err(unavailable)?;
         if inserted.rows_affected() == 0 {
             // An OPEN (account, symbol) row already exists — the mirror is
-            // the authority; the created event arrived late (or the position
-            // was already observed). Only closed rows re-open above.
-            tracing::warn!(
+            // the authority; the created event lost the race to the
+            // exchange-observed open. Only closed rows re-open above; the
+            // caller backfills the open row's NULL identity columns next.
+            tracing::debug!(
                 account = %snapshot.exchange_account,
                 symbol = %snapshot.symbol,
-                "open_mirror hit an open mirror row; skipping created event"
+                "open_mirror hit an open mirror row; caller enriches from the created event"
             );
             tx.commit().await.map_err(unavailable)?;
-            return Ok(());
+            return Ok(OpenMirrorOutcome::RowWasOpen);
         }
         // The `opened` audit row: delivered-on-arrival (the adapter already
         // announced the open on the created topic — never pending).
@@ -231,7 +232,91 @@ impl PositionRepository for PositionRepoPg {
         .await
         .map_err(unavailable)?;
         tx.commit().await.map_err(unavailable)?;
-        Ok(())
+        Ok(OpenMirrorOutcome::Opened)
+    }
+
+    async fn enrich_open_mirror(&self, enrich: MirrorEnrich<'_>) -> Result<bool, RepoError> {
+        let mut tx = self.pool.begin().await.map_err(unavailable)?;
+        // Row identity under the row lock: which of the three columns are
+        // still NULL decides what the backfill fills — never an overwrite.
+        let row: Option<(Uuid, Option<String>, Option<Decimal>, Option<Decimal>)> = sqlx::query_as(
+            "SELECT position_instance_id, order_link_id, stop_loss, take_profit \
+             FROM exchange.positions_v2 \
+             WHERE exchange_account = $1 AND symbol = $2 AND closed_at_ms IS NULL \
+             FOR UPDATE",
+        )
+        .bind(enrich.account)
+        .bind(enrich.symbol)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(unavailable)?;
+        let Some((instance_id, link, stop_loss, take_profit)) = row else {
+            // The row closed between the open attempt and the enrich — the
+            // close flow owns it; nothing to backfill.
+            tx.commit().await.map_err(unavailable)?;
+            return Ok(false);
+        };
+        let link_changed = link.is_none();
+        let stop_loss_changed = stop_loss.is_none();
+        let take_profit_changed = take_profit.is_none();
+        if !(link_changed || stop_loss_changed || take_profit_changed) {
+            tx.commit().await.map_err(unavailable)?;
+            return Ok(false);
+        }
+        sqlx::query(
+            "UPDATE exchange.positions_v2 SET \
+             order_link_id = COALESCE(order_link_id, $3), \
+             stop_loss = COALESCE(stop_loss, $4), \
+             take_profit = COALESCE(take_profit, $5), \
+             updated_at = now() \
+             WHERE exchange_account = $1 AND symbol = $2 AND closed_at_ms IS NULL",
+        )
+        .bind(enrich.account)
+        .bind(enrich.symbol)
+        .bind(enrich.order_link_id)
+        .bind(enrich.stop_loss)
+        .bind(enrich.take_profit)
+        .execute(&mut *tx)
+        .await
+        .map_err(unavailable)?;
+        // Protection arriving on an exchange-observed row is a real evented
+        // change: land the audit row (pending — the outbox delivers it) so
+        // the updated topic sees the same protection fact the mirror holds.
+        // A link-only backfill is identity bookkeeping, not an evented
+        // change: the row itself is the record.
+        if stop_loss_changed || take_profit_changed {
+            let changed = serde_json::json!({
+                "stop_loss": { "from": serde_json::Value::Null, "to": enrich.stop_loss.to_string() },
+                "take_profit": { "from": serde_json::Value::Null, "to": enrich.take_profit.to_string() },
+            });
+            let snapshot_json = serde_json::json!({
+                "symbol": enrich.symbol,
+                "order_link_id": enrich.order_link_id,
+                "stop_loss": enrich.stop_loss.to_string(),
+                "take_profit": enrich.take_profit.to_string(),
+                "occurred_at_ms": enrich.occurred_at_ms,
+            });
+            sqlx::query(
+                "INSERT INTO exchange.position_events_v2 \
+                 (exchange_account, symbol, position_instance_id, change_kind, source, changed, \
+                  snapshot, topic, event_id, payload, occurred_at_ms) \
+                 VALUES ($1, $2, $3, 'protection_changed', 'created_event', $4::jsonb, $5::jsonb, $6, $7, $8::jsonb, $9)",
+            )
+            .bind(enrich.account)
+            .bind(enrich.symbol)
+            .bind(instance_id)
+            .bind(jsonb_text(&changed))
+            .bind(jsonb_text(&snapshot_json))
+            .bind(UPDATED_TOPIC)
+            .bind(Uuid::new_v4())
+            .bind(jsonb_text(&snapshot_json))
+            .bind(enrich.occurred_at_ms)
+            .execute(&mut *tx)
+            .await
+            .map_err(unavailable)?;
+        }
+        tx.commit().await.map_err(unavailable)?;
+        Ok(true)
     }
 
     async fn upsert_mirror(&self, write: MirrorWrite<'_>) -> Result<Option<Uuid>, RepoError> {

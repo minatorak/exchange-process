@@ -26,6 +26,27 @@ pub(crate) struct MirrorOpen<'a> {
     pub(crate) source: ChangeSource,
 }
 
+/// What `open_mirror` did: opened a fresh instance, or found an OPEN row
+/// already present — the created event lost the race to the watcher's
+/// exchange-observed open, which carries no link id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OpenMirrorOutcome {
+    Opened,
+    RowWasOpen,
+}
+
+/// One identity/protection backfill of an OPEN exchange-observed row from
+/// the late created event: only NULL columns are filled, never overwritten.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct MirrorEnrich<'a> {
+    pub(crate) account: Uuid,
+    pub(crate) symbol: &'a str,
+    pub(crate) order_link_id: &'a str,
+    pub(crate) stop_loss: Decimal,
+    pub(crate) take_profit: Decimal,
+    pub(crate) occurred_at_ms: i64,
+}
+
 /// One observed-snapshot write: the upsert plus, when `diff` is `Some`,
 /// the `updated` event row — one transaction.
 #[derive(Debug, Clone, Copy)]
@@ -176,8 +197,18 @@ pub(crate) trait PositionRepository: Send + Sync {
     /// Open a mirror row from a created event or an exchange-observed
     /// position: one transaction inserts the row AND the `opened` audit
     /// event (never pending — the open was announced on the adapter's
-    /// `created` topic, or by the exchange itself).
-    async fn open_mirror(&self, open: MirrorOpen<'_>) -> Result<(), RepoError>;
+    /// `created` topic, or by the exchange itself). `RowWasOpen` means the
+    /// watcher's exchange-observed open won the race; the caller then
+    /// backfills the row through `enrich_open_mirror`.
+    async fn open_mirror(&self, open: MirrorOpen<'_>) -> Result<OpenMirrorOutcome, RepoError>;
+
+    /// Fill the NULL identity/protection columns of an OPEN row from its
+    /// late created event (the created event lost the race to the
+    /// exchange-observed open): `order_link_id`, `stop_loss`, `take_profit`
+    /// are only filled where NULL, never overwritten. Returns whether any
+    /// column was filled; a protection fill also lands its audit event row
+    /// in the same transaction.
+    async fn enrich_open_mirror(&self, enrich: MirrorEnrich<'_>) -> Result<bool, RepoError>;
 
     /// Apply an observed snapshot: one transaction upserts the mirror row
     /// and, when `diff` carries an evented change, inserts the `updated`

@@ -11,8 +11,8 @@ use uuid::Uuid;
 
 use crate::domain::position::{ChangeKind, PositionSnapshot};
 use crate::domain::repo::{
-    ChangeSource, CloseWrite, MirrorOpen, MirrorRow, MirrorWrite, OpenMirrorPosition, PendingEvent,
-    PositionRepository, RepoError,
+    ChangeSource, CloseWrite, MirrorEnrich, MirrorOpen, MirrorRow, MirrorWrite, OpenMirrorOutcome,
+    OpenMirrorPosition, PendingEvent, PositionRepository, RepoError,
 };
 
 #[derive(Default)]
@@ -136,7 +136,7 @@ impl PositionRepository for FakePositionRepository {
         }))
     }
 
-    async fn open_mirror(&self, open: MirrorOpen<'_>) -> Result<(), RepoError> {
+    async fn open_mirror(&self, open: MirrorOpen<'_>) -> Result<OpenMirrorOutcome, RepoError> {
         self.check_write()?;
         let mut rows = self.rows.lock().unwrap();
         let key = (open.snapshot.exchange_account, open.snapshot.symbol.clone());
@@ -146,7 +146,7 @@ impl PositionRepository for FakePositionRepository {
             // The real repository relies on the primary key the same way:
             // an OPEN row wins; only a closed row re-opens under the new
             // instance.
-            return Ok(());
+            return Ok(OpenMirrorOutcome::RowWasOpen);
         }
         rows.insert(
             key,
@@ -164,7 +164,33 @@ impl PositionRepository for FakePositionRepository {
             pending: false,
             fallback: false,
         });
-        Ok(())
+        Ok(OpenMirrorOutcome::Opened)
+    }
+
+    async fn enrich_open_mirror(&self, enrich: MirrorEnrich<'_>) -> Result<bool, RepoError> {
+        self.check_write()?;
+        let mut rows = self.rows.lock().unwrap();
+        let key = (enrich.account, enrich.symbol.to_owned());
+        let Some(row) = rows.get_mut(&key) else {
+            return Ok(false);
+        };
+        if !row.is_open() {
+            return Ok(false);
+        }
+        let mut changed = false;
+        if row.order_link_id.is_none() {
+            row.order_link_id = Some(enrich.order_link_id.to_owned());
+            changed = true;
+        }
+        if row.stop_loss.is_none() {
+            row.stop_loss = Some(enrich.stop_loss);
+            changed = true;
+        }
+        if row.take_profit.is_none() {
+            row.take_profit = Some(enrich.take_profit);
+            changed = true;
+        }
+        Ok(changed)
     }
 
     async fn upsert_mirror(&self, write: MirrorWrite<'_>) -> Result<Option<Uuid>, RepoError> {

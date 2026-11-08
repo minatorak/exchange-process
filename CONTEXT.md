@@ -27,12 +27,16 @@ _Avoid_: trigger
 ### Events
 
 **Created trigger**:
-`exchange.position.v2.created` จาก exchange-adapter — fast path ให้ service insert mirror row ทันที + ensure watcher; **ไม่ใช่ guarantee เดียว**: resweep + WS/reconcile เปิด row แบบ exchange-observed ให้ position ที่ event หาย/เทรดมือ
-_Avoid_: "position created by us" (manual trade ก็เข้า mirror), outbox entry (created ไม่ถูก re-publish ที่นี่)
+`exchange.position.v2.created` จาก exchange-adapter — fast path ให้ service insert mirror row ทันที + ensure watcher; **ไม่ใช่ guarantee เดียว**: resweep + WS/reconcile เปิด row แบบ exchange-observed ให้ position ที่ event หาย/เทรดมือ และเมื่อ event มาทีหลัง row ที่เปิดแล้ว มันคือแหล่งความจริงของ identity/protection — เติมเฉพาะช่องว่าง (ADR-0006)
+_Avoid_: "position created by us" (manual trade ก็เข้า mirror), outbox entry (created ไม่ถูก re-publish ที่นี่), "ทิ้ง event เพราะ row เปิดอยู่" (มัน enrich ไม่ใช่ skip)
 
 **Exchange-observed open**:
-position ที่เห็นจาก stream/reconcile ก่อน created event — เปิด mirror row โดยไม่มี `order_link_id` (หรือเอาจาก execution stream ถ้ามี)
+position ที่เห็นจาก stream/reconcile ก่อน created event — เปิด mirror row โดยไม่มี `order_link_id` (recovery: created event มาทีหลังเติมให้ / ตอน close ใช้ link จาก closed-pnl ถ้า records เห็นพ้องกัน)
 _Avoid_: orphan (มันถูก track ปกติ)
+
+**Ledger attribution**:
+link id ที่ closed event จะแบก ณ ตอน publish — mirror ของ position เป็นตัวเดิมพัน (จาก created event), `/v5/position/closed-pnl` เป็น fallback เมื่อ mirror ว่าง (Bybit รายงาน link ของ entry สำหรับ bracket close), records ที่เห็นไม่ตรงกัน = ว่าง + WARN ห้ามเดา (ADR-0006)
+_Avoid_: execution-stream match (ยังไม่ได้ implement — ตัวเลือกอนาคต), การเดา link เมื่อ ambiguous
 
 **Closed totals**:
 ค่า close ที่มาจาก `/v5/position/closed-pnl` ของ exchange: `closed_pnl_usd` = Σ closedPnl, `closed_fee_usd` = Σ(openFee+closeFee), ราคาเฉลี่ยถ่วงน้ำหนักด้วย cumEntryValue/cumExitValue; ledger ยังว่างหลัง retry → ปิดด้วยค่า mirror + mark **fallback** ใน payload

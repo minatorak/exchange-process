@@ -3,6 +3,12 @@
 //! repository's one transaction. `order_link_id` is known from the event —
 //! no waiting for an execution-stream match — and re-delivery of the same
 //! event is a no-op while the mirror row is still open.
+//!
+//! When the watcher's exchange-observed open won the race (the WS position
+//! push arrives ~1s after the fill, the created event ~1s after the ACK),
+//! the open row has no link id and the event's identity/protection facts
+//! backfill it instead — only NULL columns, never an overwrite — so the
+//! close flow can attribute the position by its entry link.
 
 use rust_decimal::Decimal;
 use std::sync::Arc;
@@ -10,7 +16,8 @@ use uuid::Uuid;
 
 use crate::domain::position::{PositionSnapshot, Side};
 use crate::domain::repo::{
-    ChangeSource, MirrorIdentity, MirrorOpen, PositionRepository, RepoError,
+    ChangeSource, MirrorEnrich, MirrorIdentity, MirrorOpen, OpenMirrorOutcome, PositionRepository,
+    RepoError,
 };
 
 /// The decoded `exchange.position.v2.created` payload (codec-pinned in
@@ -33,6 +40,9 @@ pub(crate) struct CreatedPosition {
 pub(crate) enum CreatedOutcome {
     /// The mirror row was opened and the audit event written.
     Inserted,
+    /// The row had opened exchange-observed (the event lost the race); the
+    /// event's link/protection backfilled its NULL columns.
+    Enriched,
     /// An open mirror row for this link id (or symbol) already exists —
     /// redelivery or a duplicate; safe to skip.
     AlreadyOpen,
@@ -77,7 +87,8 @@ impl<R: PositionRepository> CreatedIngestor<R> {
             occurred_at_ms: created.occurred_at_ms,
             seq: None,
         };
-        self.repo
+        match self
+            .repo
             .open_mirror(MirrorOpen {
                 snapshot: &snapshot,
                 instance_id: Uuid::new_v4(),
@@ -88,8 +99,40 @@ impl<R: PositionRepository> CreatedIngestor<R> {
                 },
                 source: ChangeSource::CreatedEvent,
             })
-            .await?;
-        Ok(CreatedOutcome::Inserted)
+            .await?
+        {
+            OpenMirrorOutcome::Opened => Ok(CreatedOutcome::Inserted),
+            OpenMirrorOutcome::RowWasOpen => {
+                // The watcher's exchange-observed open won the race: the row
+                // carries no link id and its protection may be unknown. The
+                // created event is the identity/protection source — fill the
+                // NULL columns so the close flow attributes by entry link.
+                let enriched = self
+                    .repo
+                    .enrich_open_mirror(MirrorEnrich {
+                        account: created.account_id,
+                        symbol: &created.symbol,
+                        order_link_id: &created.order_link_id,
+                        stop_loss: created.stop_loss,
+                        take_profit: created.take_profit,
+                        occurred_at_ms: created.occurred_at_ms,
+                    })
+                    .await?;
+                if enriched {
+                    tracing::info!(
+                        account = %created.account_id,
+                        symbol = %created.symbol,
+                        order_link_id = %created.order_link_id,
+                        "late created event backfilled the exchange-observed row"
+                    );
+                    Ok(CreatedOutcome::Enriched)
+                } else {
+                    // Nothing NULL left (an identity the mirror already
+                    // knew); nothing changed.
+                    Ok(CreatedOutcome::AlreadyOpen)
+                }
+            }
+        }
     }
 }
 
@@ -137,6 +180,107 @@ mod tests {
             CreatedOutcome::AlreadyOpen
         );
         assert_eq!(repo.opened_rows().len(), 1);
+    }
+
+    /// The race: the watcher's exchange-observed open won, so the row has no
+    /// link id and no protection; the late created event backfills the NULL
+    /// columns — and a second delivery of the same event is a plain skip
+    /// because the link is now set.
+    #[tokio::test]
+    async fn late_created_event_enriches_the_exchange_observed_row() {
+        let repo = Arc::new(FakePositionRepository::default());
+        let ingestor = CreatedIngestor::new(repo.clone());
+        let event = created("op-1");
+        // The exchange-observed open: no link, no protection yet.
+        repo.upsert_mirror(crate::domain::repo::MirrorWrite {
+            next: &PositionSnapshot {
+                exchange_account: event.account_id,
+                symbol: event.symbol.clone(),
+                side: Some(Side::Buy),
+                size: Some(event.quantity),
+                avg_price: None,
+                stop_loss: None,
+                take_profit: None,
+                leverage: None,
+                position_status: None,
+                unrealised_pnl: None,
+                position_value: None,
+                occurred_at_ms: event.occurred_at_ms,
+                seq: Some(1),
+            },
+            diff: None,
+            instance_id: Uuid::new_v4(),
+            order_link_id: None,
+            identity: &identity(),
+            source: crate::domain::repo::ChangeSource::Ws,
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(
+            ingestor.ingest(&event).await.unwrap(),
+            CreatedOutcome::Enriched
+        );
+        let row = repo.row(event.account_id, &event.symbol).unwrap();
+        assert_eq!(row.order_link_id.as_deref(), Some("op-1"));
+        assert_eq!(row.stop_loss, Some(event.stop_loss));
+        assert_eq!(row.take_profit, Some(event.take_profit));
+
+        // Redelivery of the same event: the link now resolves an open row —
+        // plain duplicate, nothing re-fills.
+        assert_eq!(
+            ingestor.ingest(&event).await.unwrap(),
+            CreatedOutcome::AlreadyOpen
+        );
+        let after = repo.row(event.account_id, &event.symbol).unwrap();
+        assert_eq!(after.order_link_id, row.order_link_id);
+        assert_eq!(after.stop_loss, row.stop_loss);
+        assert_eq!(after.take_profit, row.take_profit);
+        assert_eq!(after.size, row.size);
+    }
+
+    /// A row that already knows its identity (another link) is never
+    /// overwritten by a late created event — but its missing protection is
+    /// still filled, so the outcome is an enrich.
+    #[tokio::test]
+    async fn enrich_never_overwrites_known_columns() {
+        let repo = Arc::new(FakePositionRepository::default());
+        let ingestor = CreatedIngestor::new(repo.clone());
+        let event = created("op-1");
+        repo.upsert_mirror(crate::domain::repo::MirrorWrite {
+            next: &PositionSnapshot {
+                exchange_account: event.account_id,
+                symbol: event.symbol.clone(),
+                side: Some(Side::Buy),
+                size: Some(event.quantity),
+                avg_price: None,
+                stop_loss: None,
+                take_profit: None,
+                leverage: None,
+                position_status: None,
+                unrealised_pnl: None,
+                position_value: None,
+                occurred_at_ms: event.occurred_at_ms,
+                seq: Some(1),
+            },
+            diff: None,
+            instance_id: Uuid::new_v4(),
+            order_link_id: Some("op-known"),
+            identity: &identity(),
+            source: crate::domain::repo::ChangeSource::Ws,
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(
+            ingestor.ingest(&event).await.unwrap(),
+            CreatedOutcome::Enriched
+        );
+        let row = repo.row(event.account_id, &event.symbol).unwrap();
+        assert_eq!(row.order_link_id.as_deref(), Some("op-known"));
+        // Protection stays fillable even though the link was not.
+        assert_eq!(row.stop_loss, Some(event.stop_loss));
+        assert_eq!(row.take_profit, Some(event.take_profit));
     }
 
     #[tokio::test]

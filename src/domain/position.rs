@@ -439,6 +439,44 @@ fn average(value: Decimal, divisor: Decimal) -> Decimal {
     }
 }
 
+/// Attribution the exchange's own closed-pnl records carry: for a bracket
+/// (SL/TP) close Bybit reports the parent entry's `orderLinkId` on the
+/// records, so a position whose created event was lost can still be
+/// attributed at close time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LedgerAttribution {
+    /// Every non-empty record link agrees on one id — safe to attribute.
+    Single(String),
+    /// No record carries a link (manual close, or no records at all).
+    None,
+    /// The records disagree — attribution must not guess, because the link
+    /// id is the ledger key downstream (order-process books PnL by it).
+    Ambiguous,
+}
+
+/// The one link id the closed-pnl records point at, when they agree.
+pub(crate) fn ledger_attribution(records: &[ClosedPnlRecord]) -> LedgerAttribution {
+    let mut single: Option<&str> = None;
+    for record in records {
+        if record.order_link_id.is_empty() {
+            continue;
+        }
+        match single {
+            // A second, different link means several closing orders —
+            // attribution stops rather than picking one.
+            Some(existing) if existing != record.order_link_id => {
+                return LedgerAttribution::Ambiguous;
+            }
+            Some(_) => {}
+            None => single = Some(&record.order_link_id),
+        }
+    }
+    match single {
+        Some(link) => LedgerAttribution::Single(link.to_owned()),
+        None => LedgerAttribution::None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -567,8 +605,28 @@ mod tests {
         entry_value: &str,
         exit_value: &str,
     ) -> ClosedPnlRecord {
+        record_with_link(
+            "op-1",
+            size,
+            pnl,
+            open_fee,
+            close_fee,
+            entry_value,
+            exit_value,
+        )
+    }
+
+    fn record_with_link(
+        order_link_id: &str,
+        size: &str,
+        pnl: &str,
+        open_fee: &str,
+        close_fee: &str,
+        entry_value: &str,
+        exit_value: &str,
+    ) -> ClosedPnlRecord {
         ClosedPnlRecord {
-            order_link_id: "op-1".to_owned(),
+            order_link_id: order_link_id.to_owned(),
             closed_size: Decimal::from_str_exact(size).unwrap(),
             closed_pnl: Decimal::from_str_exact(pnl).unwrap(),
             open_fee: Decimal::from_str_exact(open_fee).unwrap(),
@@ -577,6 +635,50 @@ mod tests {
             cum_exit_value: Decimal::from_str_exact(exit_value).unwrap(),
             updated_at_ms: 1_788_948_000_400,
         }
+    }
+
+    #[test]
+    fn ledger_attribution_single_agreeing_link_wins() {
+        let records = [
+            record_with_link("op-1", "433.6", "-0.37", "0.05", "0.06", "100", "100.37"),
+            record_with_link("op-1", "0.0", "0", "0", "0", "0", "0"),
+        ];
+        assert_eq!(
+            ledger_attribution(&records),
+            LedgerAttribution::Single("op-1".to_owned())
+        );
+    }
+
+    #[test]
+    fn ledger_attribution_ignores_empty_links_and_answers_none() {
+        let records = [
+            record_with_link("", "433.6", "-0.37", "0.05", "0.06", "100", "100.37"),
+            record_with_link("", "0.0", "0", "0", "0", "0", "0"),
+        ];
+        assert_eq!(ledger_attribution(&records), LedgerAttribution::None);
+        assert_eq!(ledger_attribution(&[]), LedgerAttribution::None);
+    }
+
+    #[test]
+    fn ledger_attribution_disagreeing_links_are_ambiguous() {
+        let records = [
+            record_with_link("op-1", "200", "-0.2", "0.01", "0.01", "50", "50.2"),
+            record_with_link("op-2", "233.6", "-0.17", "0.04", "0.05", "50", "50.17"),
+        ];
+        assert_eq!(ledger_attribution(&records), LedgerAttribution::Ambiguous);
+    }
+
+    #[test]
+    fn ledger_attribution_repeated_agreeing_links_stay_single() {
+        let records = [
+            record_with_link("op-1", "100", "-0.1", "0.01", "0.01", "25", "25.1"),
+            record_with_link("", "100", "-0.1", "0.01", "0.01", "25", "25.1"),
+            record_with_link("op-1", "100", "-0.1", "0.01", "0.01", "25", "25.1"),
+        ];
+        assert_eq!(
+            ledger_attribution(&records),
+            LedgerAttribution::Single("op-1".to_owned())
+        );
     }
 
     #[test]

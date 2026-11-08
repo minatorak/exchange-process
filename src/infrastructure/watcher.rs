@@ -14,7 +14,8 @@ use tracing::{debug, error, info, warn};
 
 use crate::application::ingest::{IngestOutcome, MirrorIdentity, MirrorIngestor};
 use crate::domain::position::{
-    ClosedPnlRecord, ClosedTotals, PositionSnapshot, Side, aggregate_closed,
+    ClosedPnlRecord, ClosedTotals, LedgerAttribution, PositionSnapshot, Side, aggregate_closed,
+    ledger_attribution,
 };
 use crate::domain::repo::{ChangeSource, CloseWrite, PositionRepository};
 
@@ -304,6 +305,65 @@ impl<W: WsSession, R: RestSource, Repo: PositionRepository + 'static> Watcher<W,
         Ok(())
     }
 
+    /// The link id the closed event carries: the mirror's own link (from the
+    /// created event) is the authority; the exchange's closed-pnl records
+    /// backfill only when the mirror never learned one — for a bracket close
+    /// Bybit reports the parent entry's link on the records, which recovers
+    /// positions whose created event was lost. A close that ends with no
+    /// link anywhere publishes unattributed: order-process freezes the
+    /// position's capital and stores the event as evidence, so this must be
+    /// loud in the logs.
+    fn attribute_close_link(
+        &self,
+        mirror_link: Option<&str>,
+        ledger: LedgerAttribution,
+        symbol: &str,
+    ) -> Option<String> {
+        match mirror_link {
+            Some(link) => {
+                if let LedgerAttribution::Single(ledger_link) = &ledger
+                    && ledger_link != link
+                {
+                    warn!(
+                        symbol = %symbol,
+                        mirror_link = %link,
+                        ledger_link = %ledger_link,
+                        "closed-pnl attribution disagrees with the mirror link; keeping the mirror"
+                    );
+                }
+                Some(link.to_owned())
+            }
+            None => match ledger {
+                LedgerAttribution::Single(link) => {
+                    info!(
+                        symbol = %symbol,
+                        order_link_id = %link,
+                        "mirror had no link id; attributing the close from the closed-pnl ledger"
+                    );
+                    Some(link)
+                }
+                LedgerAttribution::Ambiguous => {
+                    warn!(
+                        event_name = "closed_event_unattributed",
+                        reason_code = "ledger_links_ambiguous",
+                        symbol = %symbol,
+                        "closed-pnl records disagree on the link id; publishing the close unattributed"
+                    );
+                    None
+                }
+                LedgerAttribution::None => {
+                    warn!(
+                        event_name = "closed_event_unattributed",
+                        reason_code = "no_link_anywhere",
+                        symbol = %symbol,
+                        "no mirror link and no closed-pnl link; publishing the close unattributed"
+                    );
+                    None
+                }
+            },
+        }
+    }
+
     /// Close one position instance: settled values from the closed-pnl
     /// ledger (bounded settle retries), then `mark_closed` in one
     /// transaction. When the ledger answers nothing within the budget, the
@@ -339,11 +399,16 @@ impl<W: WsSession, R: RestSource, Repo: PositionRepository + 'static> Watcher<W,
                         break;
                     }
                     let totals = aggregate_closed(&parsed, side);
+                    let resolved_link = self.attribute_close_link(
+                        order_link_id.as_deref(),
+                        ledger_attribution(&parsed),
+                        symbol,
+                    );
                     let marked = self.repo.mark_closed(CloseWrite {
                         account: self.account.exchange_account,
                         symbol,
                         instance_id,
-                        order_link_id: order_link_id.as_deref(),
+                        order_link_id: resolved_link.as_deref(),
                         identity: &self.identity,
                         totals: &totals,
                         fallback: false,
@@ -403,11 +468,13 @@ impl<W: WsSession, R: RestSource, Repo: PositionRepository + 'static> Watcher<W,
                 Side::Sell => "Sell",
             },
         };
+        let resolved_link =
+            self.attribute_close_link(order_link_id.as_deref(), LedgerAttribution::None, symbol);
         let marked = self.repo.mark_closed(CloseWrite {
             account: self.account.exchange_account,
             symbol,
             instance_id,
-            order_link_id: order_link_id.as_deref(),
+            order_link_id: resolved_link.as_deref(),
             identity: &self.identity,
             totals: &totals,
             fallback: true,

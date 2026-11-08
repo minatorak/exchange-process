@@ -206,9 +206,14 @@ impl<R: PositionRepository + 'static> SessionHandler for CreatedHandler<R> {
             }
         };
         match self.ingestor.ingest(&created).await {
-            // Inserted and AlreadyOpen both decided: the transaction ran (or
-            // the redelivery skip decided), the offset may move.
-            Ok(outcome @ (CreatedOutcome::Inserted | CreatedOutcome::AlreadyOpen)) => {
+            // Inserted, Enriched, and AlreadyOpen all decided: the
+            // transaction ran (or the redelivery skip decided), the offset
+            // may move.
+            Ok(
+                outcome @ (CreatedOutcome::Inserted
+                | CreatedOutcome::Enriched
+                | CreatedOutcome::AlreadyOpen),
+            ) => {
                 info!(
                     account_id = %created.account_id,
                     order_link_id = %created.order_link_id,
