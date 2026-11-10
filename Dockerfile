@@ -23,7 +23,7 @@
 #   - NEVER use `imagePullPolicy: Always` with the local tag this image is
 #     built under
 
-FROM docker.io/library/rust:1.98-bookworm AS builder
+FROM docker.io/library/rust:1.99.1-bookworm AS builder
 
 WORKDIR /workspace
 
