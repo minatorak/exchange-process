@@ -46,3 +46,12 @@ Infra-managed `trading_admin` owns schema `exchange`; runtime roles own only the
 ## External systems
 
 **PostgreSQL** (แชร์กับ adapter), **Kafka/Redpanda** (consume `created`, produce `updated`/`closed`), **Bybit private WS + REST** (ต่อ account ด้วย decrypted credentials ใน memory), **health listener** — ไม่มีระบบอื่น
+
+## เอกสารที่เกี่ยวข้อง
+
+- วิธีติดตั้ง รัน และคำสั่งที่ใช้ประจำ: [README.md](README.md) — เอกสารนี้อธิบายเฉพาะสถาปัตยกรรม ไม่ซ้ำขั้นตอนใน README
+- กฎสำหรับ agent: [AGENTS.md](AGENTS.md)
+- คำศัพท์โดเมน: [CONTEXT.md](CONTEXT.md)
+- โครงสร้างไฟล์: [STRUCTURE.md](STRUCTURE.md)
+- decision records: [docs/adr/](docs/adr/)
+- workflow ที่ไม่ใช่ request/response: [docs/process/](docs/process/README.md)
