@@ -35,7 +35,7 @@ ENV CARGO_PROFILE_RELEASE_STRIP=symbols \
 
 # rdkafka's cmake-build feature compiles librdkafka statically; the rust
 # image ships gcc/g++ and make but not cmake.
-RUN apt-get update \
+RUN apt-get update -o Acquire::Max-FutureTime=86400 \
     && apt-get install -y --no-install-recommends cmake \
     && rm -rf /var/lib/apt/lists/*
 
