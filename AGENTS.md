@@ -23,3 +23,4 @@
 - ตาราง shape ใหญ่รอบหน้า = สร้าง `*_v3` ข้างเดิม (policy ของ suffix `_v2`)
 - Tests: unit ของ diff/dedupe/aggregation + ingest idempotency + outbox retry + watcher flows อยู่ใน module ของแต่ละ file; fixture ของ event ต้องตรง `contracts/testdata/events/` (copied verbatim — แก้ registry ก่อนเสมอถ้าจะแก้ field)
 - `make test && make lint` ต้องผ่านก่อนจบทุกงาน
+- ปิดงาน (close feature branch) ที่แตะ code ซึ่งเข้า container ต้องรัน `make image` (ENV=dev เป็นค่าเริ่มต้น) ให้ผ่านด้วย — image build fail = ปิด task สุดท้ายของ feature ไม่ได้
