@@ -11,19 +11,44 @@ Architecture **as the code stands today**. Decision rationale: [docs/adr/](docs/
 
 ## 2. Repository Structure
 
-Single package (ADR-0003): `src/<layer>.rs` + `src/<layer>/`.
+Single package (ADR-0003). One directory per layer under `src/`, each with a layer root module `src/<layer>.rs`.
 
-| Path | Content |
-| --- | --- |
-| `src/domain/` | `PositionSnapshot`, diff engine (evented vs stored-only) + seq dedupe, closed-pnl aggregation (exact `Decimal`), repository/outbox ports — no I/O |
-| `src/application/` | `MirrorIngestor` (diff → tx: mirror + event row), `CreatedIngestor` (created event → tx: open row + audit + idempotency), `KafkaPublisher` port |
-| `src/api/` | Health probes only |
-| `src/infrastructure/` | Kafka consumer session/supervisor/DLQ, outbox publisher + producer adapter, created-event codec (fixture-pinned), PostgreSQL (pool pin `search_path=process,exchange,public`, repos, read-only account source), AES-256-GCM credential crypto (key shared with the adapter), Bybit mapping/watcher/supervisor |
-| `src/runtime/` | Config (toml + env precedence) + composition root |
-| `src/main.rs`, `src/boundary.rs` | Entry point; static layer-boundary test |
-| `migrations/` | SQLx stream for the `process` migrator; business tables are written fully-qualified into `exchange.*` |
-| `third_party/bybit-rs/` | Git submodule: low-level Bybit transport |
-| `docs/adr/`, `docs/process/` | Decision records; workflow docs for the non-request/response flows |
+```text
+exchange-process/
+├── Cargo.toml                         # single package manifest
+├── Dockerfile, Makefile, rust-toolchain.toml
+├── config.toml                        # local non-secret settings
+├── STRUCTURE.md                       # layout reference
+├── src/
+│   ├── main.rs                        # calls runtime::run()
+│   ├── runtime.rs                     # layer root
+│   ├── runtime/                       # config.rs (toml + env precedence), run.rs (composition root)
+│   ├── domain.rs                      # layer root
+│   ├── domain/                        # position.rs (PositionSnapshot, diff engine with seq dedupe, closed-PnL aggregation in exact Decimal), repo.rs (repository + outbox ports); no I/O
+│   ├── application.rs                 # layer root
+│   ├── application/                   # ingest.rs (MirrorIngestor: diff -> tx mirror + event row), created.rs (CreatedIngestor: created event -> tx open row + audit + idempotency), ports.rs (KafkaPublisher port), fake_repo.rs (in-memory repository for tests)
+│   ├── api.rs                         # layer root
+│   ├── api/                           # health.rs: health probes only
+│   ├── infrastructure.rs              # layer root
+│   ├── infrastructure/
+│   │   ├── kafka.rs                   # Kafka consumer session, supervisor, DLQ
+│   │   ├── outbox_publisher.rs        # outbox publisher + producer adapter
+│   │   ├── created_codec.rs           # created-event codec (fixture-pinned)
+│   │   ├── crypto.rs                  # AES-256-GCM credential crypto (key shared with the adapter)
+│   │   ├── bybit_ws.rs                # untrusted-input mapping of Bybit position payloads
+│   │   ├── watcher.rs, supervisor.rs  # per-account watcher (private WS + periodic REST) and its lifecycle
+│   │   └── postgres/                  # pool.rs (search_path=process,exchange,public), position_repo.rs, events_repo.rs, accounts.rs (read-only account source), migrations.rs
+│   ├── boundary.rs                    # static layer-boundary test
+├── migrations/                        # SQLx stream for the `process` migrator; business tables are written fully qualified into exchange.*
+├── third_party/
+│   ├── bybit-rs/                      # git submodule: low-level Bybit transport
+├── docs/
+│   ├── adr/                           # decision records
+│   ├── process/                       # workflow docs for the non-request/response flows
+├── scripts/
+│   └── build-image.sh                 # container image build
+└── ARCHITECTURE.md, CONTEXT.md, AGENTS.md, README.md
+```
 
 ## 3. Dependency Rules
 
